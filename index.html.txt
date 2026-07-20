@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="manifest" href="manifest.json">
+  <title>Out of Office Check-In</title>
+  <style>
+    body { font-family: Arial, sans-serif; padding: 15px; max-width: 400px; margin: auto; }
+    .field { margin-bottom: 12px; }
+    label { font-weight: bold; display: block; margin-bottom: 4px; }
+    input[type="text"] { width: 100%; padding: 8px; box-sizing: border-box; }
+    input[type="file"] { display: none; }
+    .camera-btn { background: #6c757d; color: white; border: none; padding: 10px; width: 100%; border-radius: 6px; cursor: pointer; text-align: center; display: block; box-sizing: border-box; }
+    img { width: 100%; border-radius: 6px; margin-top: 6px; background: #eee; height: 180px; object-fit: cover; }
+    button { width: 100%; background: #28a745; color: white; border: none; padding: 10px; font-size: 15px; border-radius: 6px; margin-top: 8px; cursor: pointer; }
+    button:disabled { background: #ccc; }
+    #status { margin-top: 12px; font-weight: bold; text-align: center; }
+    .badge { padding: 4px 8px; border-radius: 4px; font-size: 12px; font-weight: bold; float: right; }
+    .online { background: #d4edda; color: #155724; }
+    .offline { background: #f8d7da; color: #721c24; }
+  </style>
+</head>
+<body>
+
+  <h3>
+    Check-In Form
+    <span id="netStatus" class="badge online">Online</span>
+  </h3>
+
+  <div class="field">
+    <label>Employee Name / ID</label>
+    <input type="text" id="employeeName" placeholder="e.g. John Doe / EMP-101" required>
+  </div>
+
+  <div class="field">
+    <label>Project Name</label>
+    <input type="text" id="projectName" placeholder="e.g. Site Alpha Build" required>
+  </div>
+
+  <div class="field">
+    <label>Location Name / Address</label>
+    <input type="text" id="locationName" placeholder="e.g. Main Gate / Block 4" required>
+  </div>
+
+  <div class="field">
+    <label>GPS Coordinates</label>
+    <button type="button" style="background: #007bff;" onclick="getLocation()">Get GPS Coordinates</button>
+    <small id="gpsText" style="color: #666;"></small>
+  </div>
+
+  <div class="field">
+    <label>Capture Photo</label>
+    <label for="cameraInput" class="camera-btn">📸 Take Photo with Camera</label>
+    <input type="file" id="cameraInput" accept="image/*" capture="environment" onchange="handlePhoto(this)">
+    <img id="photoPreview" style="display:none;" />
+  </div>
+
+  <button id="submitBtn" onclick="handleSubmit()" disabled>Submit</button>
+  <div id="status"></div>
+
+  <script>
+    const SCRIPT_URL = "YOUR_SCRIPT_URL_HERE"; // Paste your Apps Script Web App URL here
+
+    let lat = null, lng = null, photoData = null, db = null;
+
+    // Register Service Worker for offline page loading
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(err => console.log(err));
+      });
+    }
+
+    // Initialize IndexedDB
+    const req = indexedDB.open("AttendanceOfflineDB", 1);
+    req.onupgradeneeded = e => {
+      db = e.target.result;
+      if (!db.objectStoreNames.contains("submissions")) {
+        db.createObjectStore("submissions", { keyPath: "id", autoIncrement: true });
+      }
+    };
+    req.onsuccess = e => {
+      db = e.target.result;
+      syncOfflineData();
+    };
+
+    function updateOnlineStatus() {
+      const badge = document.getElementById('netStatus');
+      if (navigator.onLine) {
+        badge.innerText = "Online";
+        badge.className = "badge online";
+        syncOfflineData();
+      } else {
+        badge.innerText = "Offline";
+        badge.className = "badge offline";
+      }
+    }
+    window.addEventListener('online', updateOnlineStatus);
+    window.addEventListener('offline', updateOnlineStatus);
+    updateOnlineStatus();
+
+    function getLocation() {
+      const txt = document.getElementById('gpsText');
+      if (navigator.geolocation) {
+        txt.innerText = " Fetching GPS...";
+        navigator.geolocation.getCurrentPosition(p => {
+          lat = p.coords.latitude;
+          lng = p.coords.longitude;
+          txt.innerText = ` ${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+          checkReady();
+        }, () => txt.innerText = " GPS error", { enableHighAccuracy: true });
+      }
+    }
+
+    function handlePhoto(input) {
+      if (input.files && input.files[0]) {
+        const reader = new FileReader();
+        reader.onload = function(e) {
+          photoData = e.target.result;
+          const img = document.getElementById('photoPreview');
+          img.src = photoData;
+          img.style.display = 'block';
+          checkReady();
+        };
+        reader.readAsDataURL(input.files[0]);
+      }
+    }
+
+    function checkReady() {
+      const emp = document.getElementById('employeeName').value.trim();
+      const proj = document.getElementById('projectName').value.trim();
+      const loc = document.getElementById('locationName').value.trim();
+      document.getElementById('submitBtn').disabled = !(emp && proj && loc && lat && photoData);
+    }
+
+    document.getElementById('employeeName').addEventListener('input', checkReady);
+    document.getElementById('projectName').addEventListener('input', checkReady);
+    document.getElementById('locationName').addEventListener('input', checkReady);
+
+    function handleSubmit() {
+      document.getElementById('submitBtn').disabled = true;
+
+      const payload = {
+        employeeName: document.getElementById('employeeName').value.trim(),
+        projectName: document.getElementById('projectName').value.trim(),
+        locationName: document.getElementById('locationName').value.trim(),
+        lat: lat,
+        lng: lng,
+        image: photoData,
+        timestamp: new Date().toISOString()
+      };
+
+      if (navigator.onLine) {
+        uploadToServer(payload);
+      } else {
+        saveOffline(payload);
+      }
+    }
+
+    function uploadToServer(payload) {
+      document.getElementById('status').innerText = "Submitting...";
+      fetch(SCRIPT_URL, {
+        method: "POST",
+        mode: "no-cors",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      })
+      .then(() => {
+        document.getElementById('status').innerText = "Check-in saved successfully!";
+        setTimeout(() => location.reload(), 1500);
+      })
+      .catch(() => saveOffline(payload));
+    }
+
+    function saveOffline(payload) {
+      if (!db) return;
+      const tx = db.transaction("submissions", "readwrite");
+      tx.objectStore("submissions").add(payload);
+      tx.oncomplete = () => {
+        document.getElementById('status').innerText = "Saved offline! Will sync when reconnected.";
+        setTimeout(() => location.reload(), 2000);
+      };
+    }
+
+    function syncOfflineData() {
+      if (!db || !navigator.onLine) return;
+      const tx = db.transaction("submissions", "readonly");
+      const getAll = tx.objectStore("submissions").getAll();
+
+      getAll.onsuccess = () => {
+        const records = getAll.result;
+        if (records.length === 0) return;
+
+        document.getElementById('status').innerText = `Syncing ${records.length} record(s)...`;
+
+        records.forEach(record => {
+          const recId = record.id;
+          delete record.id;
+
+          fetch(SCRIPT_URL, {
+            method: "POST",
+            mode: "no-cors",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(record)
+          })
+          .then(() => {
+            const delTx = db.transaction("submissions", "readwrite");
+            delTx.objectStore("submissions").delete(recId);
+            document.getElementById('status').innerText = "Synced offline entries!";
+          });
+        });
+      };
+    }
+  </script>
+</body>
+</html>
